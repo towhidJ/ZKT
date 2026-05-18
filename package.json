@@ -1,0 +1,25 @@
+{
+  "name": "zkt",
+  "version": "1.0.0",
+  "description": "",
+  "main": "zkttcp.js",
+  "scripts": {
+    "dev": "nodemon zkttcp.js",
+    "start": "node zkttcp.js",
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "dotenv": "^17.4.2",
+    "env": "^0.0.2",
+    "express": "^5.2.1",
+    "node-fetch": "^2.7.0",
+    "node-zklib": "^1.3.0",
+    "nodemon": "^3.1.14",
+    "sqlite3": "^6.0.1",
+    "ws": "^8.20.1"
+  }
+}
