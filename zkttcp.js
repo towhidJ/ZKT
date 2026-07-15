@@ -7,9 +7,17 @@
  * Run:     node zkt-tcp-server.js
  */
 
+require("dotenv").config();
 const ZKLib = require("node-zklib");
 const WebSocket = require("ws");
 const express = require("express");
+const { initSaasSchema } = require("./saas-db");
+const auth = require("./auth");
+const sms = require("./sms");
+const webhook = require("./webhook");
+const email = require("./email");
+const registerRoutes = require("./routes");
+const registerAdms = require("./adms-push");
 const http = require("http");
 const https = require("https");
 const urlLib = require("url");
@@ -20,14 +28,50 @@ const app = express();
 const server = http.createServer(app);
 const wss = new WebSocket.Server({ server });
 
-const PORT = 8080;
+const PORT = Number(process.env.PORT) || 8080;
+
+// Resilience: a flaky device (e.g. node-zklib socket error) must never crash
+// the whole SaaS server. Log and keep serving all other tenants.
+process.on("unhandledRejection", (reason) => {
+  const msg = reason && reason.message ? reason.message : String(reason);
+  console.error("⚠️  Unhandled rejection (kept alive):", msg);
+});
+process.on("uncaughtException", (err) => {
+  console.error("⚠️  Uncaught exception (kept alive):", err && err.message);
+});
 
 app.use(express.json()); // Add JSON middleware for POST requests
+
+// Basic security headers (API-only server; no inline HTML to protect).
+app.use((req, res, next) => {
+  res.header("X-Content-Type-Options", "nosniff");
+  res.header("X-Frame-Options", "DENY");
+  res.header("Referrer-Policy", "no-referrer");
+  next();
+});
+app.disable("x-powered-by");
+
+// CORS: the React dashboard runs on a different origin (e.g. Vite :5173) and
+// calls this API. Auth is Bearer-token (no cookies), so "*" is safe here.
+app.use((req, res, next) => {
+  res.header("Access-Control-Allow-Origin", req.headers.origin || "*");
+  res.header("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.header(
+    "Access-Control-Allow-Methods",
+    "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+  );
+  if (req.method === "OPTIONS") return res.sendStatus(204);
+  next();
+});
+
+// This process is the API/WS backend. The management UI is the separate
+// React app in ZKT-front. Root just reports health.
+app.get("/", (req, res) => res.json({ service: "ZKT SaaS API", status: "ok" }));
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  DATABASE INIT
 // ─────────────────────────────────────────────────────────────────────────────
-const dbPath = path.join(__dirname, "zkt.db");
+const dbPath = process.env.ZKT_DB || path.join(__dirname, "zkt.db");
 const db = new sqlite3.Database(dbPath, (err) => {
   if (err) console.error("❌ Database connection error:", err.message);
   else console.log("✅ Connected to SQLite database.");
@@ -44,6 +88,17 @@ function initDB() {
           ip TEXT,
           port INTEGER,
           inport INTEGER
+        )`
+      );
+      
+      db.run(
+        `CREATE TABLE IF NOT EXISTS attendance_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          deviceId TEXT,
+          pin TEXT,
+          time TEXT,
+          status TEXT,
+          UNIQUE(pin, time)
         )`,
         (err) => {
           if (err) return reject(err);
@@ -123,7 +178,7 @@ const BIOTIME = {
   baseUrl: "http://192.168.10.11:81",
   username: "admin",
   password: "2910@Azneo",
-  pollIntervalMs: 30000,
+  pollIntervalMs: 5000,
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -132,6 +187,7 @@ const BIOTIME = {
 const deviceState = {};
 let biotimeToken = null;
 let biotimeTokenExpiry = 0;
+let saasH = null; // SQLite promise helpers, set after schema init (agent auth)
 
 // poll start time = আজ 00:00:00
 let lastPollTime = (() => {
@@ -178,9 +234,60 @@ function httpRequest(urlStr, options = {}, body = null) {
 //  BROADCAST
 // ─────────────────────────────────────────────────────────────────────────────
 function broadcast(data) {
+  if (data.type === "attendance") {
+    // Resolve the owning tenant from the device so every downstream write is scoped.
+    const dev = deviceState[data.deviceId];
+    const tenantId = (dev && dev.tenant_id) || null;
+    data.tenantId = tenantId;
+
+    try {
+      const stmt = db.prepare(
+        "INSERT OR IGNORE INTO attendance_logs (deviceId, pin, time, status, tenant_id) VALUES (?, ?, ?, ?, ?)",
+      );
+      stmt.run(data.deviceId, data.pin, data.time, data.status, tenantId);
+      stmt.finalize();
+    } catch (err) {
+      console.error("❌ Failed to save attendance to DB:", err.message);
+    }
+
+    // Outward notifications fire ONLY for genuinely new (real-time) punches —
+    // never for today's history replayed on server restart. Each is scoped to
+    // the punch's owning organization and runs fire-and-forget.
+    if (tenantId && data.source === "realtime") {
+      // Per-org webhook: the org ingests the punch into its OWN database.
+      webhook
+        .notifyPunch(tenantId, {
+          deviceId: data.deviceId,
+          deviceName: data.deviceName,
+          deviceIp: dev && dev.ip,
+          pin: String(data.pin),
+          time: data.time,
+          status: String(data.status),
+          source: data.source,
+        })
+        .catch((e) => console.error("❌ Webhook failed:", e.message));
+
+      // SMS alert (respects package sms_enabled + monthly limit).
+      sms
+        .notifyPunch(tenantId, data.pin, data.time, data.status)
+        .catch((e) => console.error("❌ SMS notify failed:", e.message));
+    }
+  }
+
   const msg = JSON.stringify(data);
   wss.clients.forEach((c) => {
-    if (c.readyState === WebSocket.OPEN) c.send(msg);
+    if (c.readyState !== WebSocket.OPEN) return;
+    // Tenant isolation: a scoped client only receives its own tenant's punches.
+    // Unscoped clients (no token / super_admin) still see everything (back-compat).
+    if (
+      data.type === "attendance" &&
+      c.tenantId &&
+      data.tenantId &&
+      c.tenantId !== data.tenantId
+    ) {
+      return;
+    }
+    c.send(msg);
   });
 }
 
@@ -285,7 +392,7 @@ async function connectBiotimeDevice(device) {
 
     lastPollTime = new Date().toISOString().slice(0, 19);
 
-    setInterval(async () => {
+    deviceState[id].pollTimer = setInterval(async () => {
       try {
         const newLogs = await fetchBiotimeRecords(lastPollTime, 200);
         const todayNew = newLogs.filter((l) => isToday(l.punch_time));
@@ -496,7 +603,109 @@ function scheduleTcpReconnect(device) {
 
 function connectDevice(device) {
   if (device.type === "biotime") return connectBiotimeDevice(device);
+  if (device.type === "adms") {
+    // push-based: nothing to dial — the device phones home to /iclock
+    deviceState[device.id] = { ...device, online: false };
+    broadcast({
+      type: "device_status",
+      id: device.id,
+      name: device.name,
+      ip: device.ip,
+      online: false,
+      status: "WAITING (ADMS)",
+    });
+    return;
+  }
+  if (device.type === "agent") {
+    // provided by a remote LAN agent; online when the agent connects
+    deviceState[device.id] = { ...device, online: false };
+    broadcast({
+      type: "device_status",
+      id: device.id,
+      name: device.name,
+      ip: device.ip,
+      online: false,
+      status: "WAITING (AGENT)",
+    });
+    return;
+  }
   return connectTcpDevice(device);
+}
+
+// Cleanly stop + forget a device (used when an org deletes it).
+function removeDevice(id) {
+  const st = deviceState[id];
+  if (!st) return;
+  if (st.heartbeatTimer) clearInterval(st.heartbeatTimer);
+  if (st.pollTimer) clearInterval(st.pollTimer);
+  if (st.zk) {
+    try {
+      st.zk.disconnect();
+    } catch (_) {}
+  }
+  delete deviceState[id];
+  console.log(`🗑️  device removed: ${id}`);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+//  DIRECT DEVICE LOG FETCHING
+// ─────────────────────────────────────────────────────────────────────────────
+async function fetchDeviceLogs(pin, startDate, endDate) {
+  let allLogs = [];
+  
+  // Default to 30 days ago if no start date
+  const startTime = startDate ? `${startDate}T00:00:00` : new Date(Date.now() - 30 * 86400000).toISOString().slice(0, 19);
+  
+  for (const deviceId in deviceState) {
+    const dev = deviceState[deviceId];
+    if (!dev.online) continue;
+
+    if (dev.type === "biotime") {
+      try {
+        const records = await fetchBiotimeRecords(startTime, 10000);
+        records.forEach(r => {
+          if (!pin || String(r.emp_code) === pin) {
+            const timeDate = (r.punch_time || "").slice(0, 10);
+            if ((!startDate || timeDate >= startDate) && (!endDate || timeDate <= endDate)) {
+               allLogs.push({ 
+                 id: Math.random().toString(36).substr(2, 9), 
+                 deviceId: dev.id, 
+                 pin: String(r.emp_code), 
+                 time: r.punch_time, 
+                 status: normalizePunchState(r.punch_state) 
+               });
+            }
+          }
+        });
+      } catch(e) { console.error(`❌ [BioTime/${dev.name}] fetch error: ${e.message}`); }
+    } else if (dev.type === "tcp" && dev.zk) {
+      try {
+        const records = await dev.zk.getAttendances();
+        if (records && records.data) {
+          records.data.forEach(r => {
+            if (!pin || String(r.deviceUserId) === pin) {
+               let tStr = r.recordTime;
+               if (tStr instanceof Date) tStr = tStr.toISOString();
+               else tStr = String(tStr);
+               
+               const tDay = tStr.slice(0, 10);
+               if ((!startDate || tDay >= startDate) && (!endDate || tDay <= endDate)) {
+                 allLogs.push({ 
+                   id: Math.random().toString(36).substr(2, 9), 
+                   deviceId: dev.id, 
+                   pin: String(r.deviceUserId), 
+                   time: tStr.replace('T', ' ').slice(0, 19), 
+                   status: String(r.type) 
+                 });
+               }
+            }
+          });
+        }
+      } catch(e) { console.error(`❌ [TCP/${dev.name}] fetch error: ${e.message}`); }
+    }
+  }
+  // Sort descending (newest first)
+  return allLogs.sort((a,b) => (a.time < b.time ? 1 : -1));
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -616,11 +825,180 @@ app.post("/api/devices/:id/users", async (req, res) => {
   }
 });
 
+// Get user attendance history (DIRECT FROM DEVICE)
+app.get("/api/attendance/:pin", async (req, res) => {
+  try {
+    const pin = req.params.pin;
+    const { start, end } = req.query;
+    const logs = await fetchDeviceLogs(pin, start, end);
+    res.json(logs.slice(0, 100));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// Get user daily punch counts (DIRECT FROM DEVICE)
+app.get("/api/attendance/:pin/stats", async (req, res) => {
+  try {
+    const pin = req.params.pin;
+    const { start, end } = req.query;
+    const logs = await fetchDeviceLogs(pin, start, end);
+    
+    const statsMap = {};
+    logs.forEach(l => {
+      const date = l.time.slice(0, 10);
+      statsMap[date] = (statsMap[date] || 0) + 1;
+    });
+
+    const statsArray = Object.keys(statsMap)
+      .map(date => ({ date, count: statsMap[date] }))
+      .sort((a, b) => (a.date < b.date ? 1 : -1))
+      .slice(0, 30);
+      
+    res.json(statsArray);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  WebSocket: send state on new connection
 // ─────────────────────────────────────────────────────────────────────────────
-wss.on("connection", async (ws) => {
+// ── Remote LAN agent protocol (over the same WS server) ─────────────────────
+// Agent sends {type:"agent_auth", key, devices:[{id,name,ip}]} first; on
+// success its punches ({type:"agent_punch", ...}) feed broadcast() like any
+// local device. See zkt-agent/ for the agent itself.
+async function handleAgentMessage(ws, msg) {
+  if (msg.type === "agent_auth") {
+    if (!saasH) return;
+    const row = await saasH.get(
+      "SELECT * FROM agent_keys WHERE key = ?",
+      [String(msg.key || "")],
+    );
+    if (!row) {
+      ws.send(JSON.stringify({ type: "auth_fail", error: "invalid agent key" }));
+      return ws.close();
+    }
+    ws.isAgent = true;
+    ws.agentTenantId = row.tenant_id;
+    ws.agentDevices = [];
+    await saasH.run(
+      "UPDATE agent_keys SET last_seen = datetime('now', (SELECT COALESCE(tz_offset_minutes,360) FROM tenants WHERE id = ?) || ' minutes') WHERE id = ?",
+      [row.tenant_id, row.id],
+    );
+    // register the agent's devices (ephemeral if not in the devices table)
+    for (const d of msg.devices || []) {
+      const id = String(d.id || "").slice(0, 64);
+      if (!id) continue;
+      ws.agentDevices.push(id);
+      deviceState[id] = {
+        ...(deviceState[id] || {}),
+        id,
+        name: d.name || id,
+        ip: d.ip || "agent",
+        type: "agent",
+        tenant_id: row.tenant_id,
+        online: true,
+      };
+      broadcast({
+        type: "device_status",
+        id,
+        name: d.name || id,
+        ip: d.ip || "agent",
+        online: true,
+        status: "ONLINE (AGENT)",
+      });
+    }
+    console.log(
+      `🛰️  Agent connected (tenant ${row.tenant_id}, ${ws.agentDevices.length} device(s))`,
+    );
+    ws.send(JSON.stringify({ type: "auth_ok" }));
+    return;
+  }
+
+  if (!ws.isAgent) return; // everything below requires auth
+
+  if (msg.type === "agent_punch") {
+    const id = String(msg.deviceId || "agent");
+    // punches are only accepted for devices this agent registered
+    if (!ws.agentDevices.includes(id)) return;
+    broadcast({
+      type: "attendance",
+      source: "realtime",
+      deviceId: id,
+      deviceName: (deviceState[id] && deviceState[id].name) || id,
+      deviceIp: "AGENT",
+      pin: String(msg.pin),
+      time: String(msg.time),
+      status: String(msg.status ?? "255"),
+      timestamp: Date.now(),
+    });
+  }
+
+  if (msg.type === "agent_device_status") {
+    const id = String(msg.deviceId || "");
+    if (!ws.agentDevices.includes(id) || !deviceState[id]) return;
+    deviceState[id].online = !!msg.online;
+    broadcast({
+      type: "device_status",
+      id,
+      name: deviceState[id].name,
+      ip: deviceState[id].ip,
+      online: !!msg.online,
+      status: msg.online ? "ONLINE (AGENT)" : "OFFLINE (AGENT)",
+    });
+  }
+}
+
+wss.on("connection", async (ws, req) => {
   console.log("🖥️  Dashboard connected");
+
+  ws.on("message", (raw) => {
+    let msg;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (typeof msg.type === "string" && msg.type.startsWith("agent_")) {
+      handleAgentMessage(ws, msg).catch((e) =>
+        console.error("agent msg error:", e.message),
+      );
+    }
+  });
+
+  ws.on("close", () => {
+    // agent gone → its devices go offline
+    if (ws.isAgent && ws.agentDevices) {
+      ws.agentDevices.forEach((id) => {
+        if (deviceState[id]) deviceState[id].online = false;
+        broadcast({
+          type: "device_status",
+          id,
+          name: deviceState[id] ? deviceState[id].name : id,
+          ip: deviceState[id] ? deviceState[id].ip : "agent",
+          online: false,
+          status: "AGENT DISCONNECTED",
+        });
+      });
+    }
+  });
+
+  // Optional tenant scoping: dashboards may connect with ?token=<jwt>.
+  // A scoped (org) client only receives its own tenant's punches; an
+  // unscoped or super_admin client sees everything (back-compat).
+  try {
+    const q = urlLib.parse(req.url, true).query;
+    if (q && q.token) {
+      const jwt = require("jsonwebtoken");
+      const secret = process.env.JWT_SECRET || "zkt-saas-dev-secret-change-me";
+      const payload = jwt.verify(q.token, secret);
+      ws.tenantId = payload.role === "super_admin" ? null : payload.tenantId;
+    }
+  } catch (e) {
+    console.warn("WS token invalid (ignored):", e.message);
+  }
+
   try {
     const devices = await getDevicesFromDB();
     ws.send(
@@ -644,9 +1022,48 @@ wss.on("connection", async (ws) => {
 //  START
 // ─────────────────────────────────────────────────────────────────────────────
 initDB()
-  .then(() => {
+  .then(async () => {
+    // Multi-tenant SaaS layer: schema + migrations + seeds, then wire modules.
+    const h = await initSaasSchema(db);
+    saasH = h;
+    auth.bindDb(h);
+    sms.bind(h, auth.getActiveSubscription);
+    webhook.bind(h);
+    email.bind(h);
+    const adms = registerAdms({ app, h, deviceState, broadcast });
+    registerRoutes({
+      app,
+      h,
+      auth,
+      sms,
+      webhook,
+      email,
+      deviceState,
+      connectDevice,
+      removeDevice,
+      adms,
+    });
+
+    // Email notification timers: expiry reminders (12h) + offline alerts (5m).
+    setTimeout(() => {
+      email.checkExpiringSubscriptions().catch((e) =>
+        console.error("expiry check failed:", e.message),
+      );
+    }, 30_000);
+    setInterval(() => {
+      email.checkExpiringSubscriptions().catch((e) =>
+        console.error("expiry check failed:", e.message),
+      );
+    }, 12 * 3600 * 1000);
+    setInterval(() => {
+      email.checkOfflineDevices(deviceState).catch((e) =>
+        console.error("offline check failed:", e.message),
+      );
+    }, 5 * 60 * 1000);
+
     server.listen(PORT, async () => {
-      console.log(`\n🚀 ZKT Server → port ${PORT}`);
+      console.log(`\n🚀 ZKT SaaS API → port ${PORT}`);
+      console.log(`   REST + WebSocket ready (UI: ZKT-front React app)`);
       console.log(`   WebSocket: ws://localhost:${PORT}\n`);
 
       try {
