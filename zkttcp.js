@@ -76,6 +76,13 @@ const db = new sqlite3.Database(dbPath, (err) => {
   if (err) console.error("❌ Database connection error:", err.message);
   else console.log("✅ Connected to SQLite database.");
 });
+// WAL lets API reads proceed while punch INSERTs are writing (rollback-journal
+// mode blocks every read during a write, which stalled the org/device pages).
+db.serialize(() => {
+  db.run("PRAGMA journal_mode = WAL");
+  db.run("PRAGMA synchronous = NORMAL");
+  db.run("PRAGMA busy_timeout = 5000");
+});
 
 function initDB() {
   return new Promise((resolve, reject) => {
@@ -174,27 +181,117 @@ function isToday(timeStr) {
 // ─────────────────────────────────────────────────────────────────────────────
 //  BIOTIME CONFIG
 // ─────────────────────────────────────────────────────────────────────────────
+// Credentials + poll rate are shared defaults; the server address is ALWAYS
+// taken from the device's own ip field (a hardcoded baseUrl here made every
+// biotime device poll the same server and show another device's punches).
 const BIOTIME = {
-  baseUrl: "http://192.168.10.11:81",
   username: "admin",
   password: "2910@Azneo",
   pollIntervalMs: 5000,
 };
 
+// One BioTime server hosts many physical terminals. When a dashboard device
+// has a serial set, only punches from that terminal (matched against the
+// transaction's terminal_sn / terminal_alias / terminal_id) belong to it;
+// no serial = take everything from the server (single-terminal setups).
+// A device may pin itself to a terminal by serial and/or by terminal IP
+// (punch records carry no IP, so IPs resolve through the server's SN→IP map).
+function matchesBiotimeTerminal(rec, device, snToIp) {
+  const bySerial = device && device.serial;
+  const byIp = device && device.terminal_ip;
+  if (!device || (!bySerial && !byIp)) return true;
+  if (bySerial) {
+    const want = String(device.serial).trim().toLowerCase();
+    const hit = [rec.terminal_sn, rec.terminal_alias, rec.terminal_id].some(
+      (v) => v != null && String(v).trim().toLowerCase() === want,
+    );
+    if (hit) return true;
+  }
+  if (byIp && snToIp) {
+    const recIp = snToIp[String(rec.terminal_sn)];
+    if (recIp && recIp === String(device.terminal_ip).trim()) return true;
+  }
+  return false;
+}
+
+// Terminal list + SN → IP map from the BioTime server's terminals API.
+// Stored per device in biotimeState: { terminals: [...], snToIp: {...} }.
+async function fetchBiotimeTerminals(deviceId, baseUrl) {
+  try {
+    const token = await ensureToken(deviceId, baseUrl);
+    const res = await httpRequest(
+      `${baseUrl}/iclock/api/terminals/?page_size=1000&format=json`,
+      { headers: { Authorization: `JWT ${token}` } },
+    );
+    if (res.status !== 200) return { terminals: [], snToIp: {} };
+    const terminals = JSON.parse(res.body).data || [];
+    const snToIp = {};
+    terminals.forEach((t) => {
+      if (t.sn) snToIp[String(t.sn)] = String(t.ip_address || "").trim();
+    });
+    return { terminals, snToIp };
+  } catch (e) {
+    console.warn(`[BioTime/${deviceId}] terminals fetch failed: ${e.message}`);
+    return { terminals: [], snToIp: {} };
+  }
+}
+
+// The BioTime terminal record a dashboard device is pinned to (by SN or IP).
+function findBiotimeTerminal(device, terminals) {
+  if (!terminals || !terminals.length) return null;
+  const sn = device.serial && String(device.serial).trim().toLowerCase();
+  const tip = device.terminal_ip && String(device.terminal_ip).trim();
+  return (
+    terminals.find(
+      (t) =>
+        (sn &&
+          [t.sn, t.alias, t.terminal_name].some(
+            (v) => v != null && String(v).trim().toLowerCase() === sn,
+          )) ||
+        (tip && String(t.ip_address || "").trim() === tip),
+    ) || null
+  );
+}
+
+// Is a BioTime terminal itself alive? Prefer last_activity recency; fall back
+// to the state/status flag some BioTime versions expose.
+function biotimeTerminalOnline(t) {
+  if (!t) return false;
+  if (t.last_activity) {
+    const ts = new Date(String(t.last_activity).replace(" ", "T")).getTime();
+    if (!isNaN(ts)) return Date.now() - ts < 10 * 60 * 1000;
+  }
+  if (t.state != null) return Number(t.state) === 1;
+  if (t.status != null) return Number(t.status) === 1;
+  return false;
+}
+
+// Device ip → BioTime base URL. Accepts "host", "host:port", or a full URL;
+// falls back to the device's port column when the ip has no port of its own.
+function biotimeBaseUrl(ip, port) {
+  if (!ip) return null;
+  if (/^https?:\/\//i.test(ip)) return ip.replace(/\/+$/, "");
+  if (!/:\d+$/.test(ip) && port) return `http://${ip}:${port}`;
+  return `http://${ip}`;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  STATE
 // ─────────────────────────────────────────────────────────────────────────────
 const deviceState = {};
-let biotimeToken = null;
-let biotimeTokenExpiry = 0;
 let saasH = null; // SQLite promise helpers, set after schema init (agent auth)
 
+// Per-BioTime-server auth/poll state, keyed by device id — MUST stay per
+// device so two BioTime devices never share a token or poll cursor.
+// { token, tokenExpiry, lastPollTime }
+const biotimeState = {};
+
 // poll start time = আজ 00:00:00
-let lastPollTime = (() => {
+function todayStartStr() {
   const d = new Date();
   d.setHours(0, 0, 0, 0);
   return d.toISOString().slice(0, 19);
-})();
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  HELPER: HTTP/HTTPS request
@@ -259,7 +356,11 @@ function broadcast(data) {
         .notifyPunch(tenantId, {
           deviceId: data.deviceId,
           deviceName: data.deviceName,
-          deviceIp: dev && dev.ip,
+          // Punch messages already carry the resolved terminal IP; the
+          // device row's ip is only the BioTime SERVER address.
+          deviceIp:
+            data.deviceIp ||
+            (dev && (dev.terminal_ip || dev.ip)),
           pin: String(data.pin),
           time: data.time,
           status: String(data.status),
@@ -294,10 +395,10 @@ function broadcast(data) {
 // ─────────────────────────────────────────────────────────────────────────────
 //  BIOTIME: Login
 // ─────────────────────────────────────────────────────────────────────────────
-async function biotimeLogin() {
-  console.log("🔐 [BioTime] Logging in...");
+async function biotimeLogin(deviceId, baseUrl) {
+  console.log(`🔐 [BioTime/${deviceId}] Logging in to ${baseUrl}...`);
   const res = await httpRequest(
-    `${BIOTIME.baseUrl}/jwt-api-token-auth/`,
+    `${baseUrl}/jwt-api-token-auth/`,
     { method: "POST", headers: { "Content-Type": "application/json" } },
     { username: BIOTIME.username, password: BIOTIME.password },
   );
@@ -305,23 +406,26 @@ async function biotimeLogin() {
     throw new Error(`BioTime login failed: HTTP ${res.status} → ${res.body}`);
   const json = JSON.parse(res.body);
   if (!json.token) throw new Error("BioTime: no token in response");
-  biotimeToken = json.token;
-  biotimeTokenExpiry = Date.now() + 23 * 60 * 60 * 1000;
-  console.log("✅ [BioTime] Login OK");
+  const st = biotimeState[deviceId] || (biotimeState[deviceId] = {});
+  st.token = json.token;
+  st.tokenExpiry = Date.now() + 23 * 60 * 60 * 1000;
+  console.log(`✅ [BioTime/${deviceId}] Login OK`);
 }
 
-async function ensureToken() {
-  if (!biotimeToken || Date.now() >= biotimeTokenExpiry) await biotimeLogin();
-  return biotimeToken;
+async function ensureToken(deviceId, baseUrl) {
+  const st = biotimeState[deviceId] || (biotimeState[deviceId] = {});
+  if (!st.token || Date.now() >= st.tokenExpiry)
+    await biotimeLogin(deviceId, baseUrl);
+  return st.token;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  BIOTIME: fetch records
 // ─────────────────────────────────────────────────────────────────────────────
-async function fetchBiotimeRecords(startTime, pageSize = 1000) {
-  const token = await ensureToken();
+async function fetchBiotimeRecords(deviceId, baseUrl, startTime, pageSize = 1000) {
+  const token = await ensureToken(deviceId, baseUrl);
   const url =
-    `${BIOTIME.baseUrl}/iclock/api/transactions/` +
+    `${baseUrl}/iclock/api/transactions/` +
     `?start_time=${encodeURIComponent(startTime)}&page_size=${pageSize}&format=json`;
 
   let res = await httpRequest(url, {
@@ -329,9 +433,9 @@ async function fetchBiotimeRecords(startTime, pageSize = 1000) {
   });
 
   if (res.status === 401) {
-    console.warn("[BioTime] 401 – re-logging in...");
-    biotimeToken = null;
-    const t2 = await ensureToken();
+    console.warn(`[BioTime/${deviceId}] 401 – re-logging in...`);
+    if (biotimeState[deviceId]) biotimeState[deviceId].token = null;
+    const t2 = await ensureToken(deviceId, baseUrl);
     res = await httpRequest(url, { headers: { Authorization: `JWT ${t2}` } });
   }
 
@@ -343,7 +447,8 @@ async function fetchBiotimeRecords(startTime, pageSize = 1000) {
 //  BIOTIME device: today history + polling
 // ─────────────────────────────────────────────────────────────────────────────
 async function connectBiotimeDevice(device) {
-  const { id, name, ip } = device;
+  const { id, name, ip, port } = device;
+  const baseUrl = biotimeBaseUrl(ip, port);
   deviceState[id] = { ...device, online: false };
   broadcast({
     type: "device_status",
@@ -353,15 +458,28 @@ async function connectBiotimeDevice(device) {
     online: false,
     status: "CONNECTING (BioTime)",
   });
+  if (!baseUrl) {
+    console.error(`❌ [BioTime/${name}] no ip configured`);
+    broadcast({ type: "device_status", id, name, ip, online: false, status: "NO IP" });
+    return;
+  }
 
   try {
-    const todayStart = new Date();
-    todayStart.setHours(0, 0, 0, 0);
-    const allLogs = await fetchBiotimeRecords(
-      todayStart.toISOString().slice(0, 19),
-    );
+    const bst = biotimeState[id] || (biotimeState[id] = {});
+    const tinfo = await fetchBiotimeTerminals(id, baseUrl);
+    bst.terminals = tinfo.terminals;
+    bst.snToIp = tinfo.snToIp;
+    // Pinned to one terminal → that terminal's own state decides online/offline
+    const pinned = !!(device.serial || device.terminal_ip);
+    const termAlive = () =>
+      !pinned ||
+      biotimeTerminalOnline(findBiotimeTerminal(device, bst.terminals));
+    const allLogs = await fetchBiotimeRecords(id, baseUrl, todayStartStr());
 
-    const todayLogs = allLogs.filter((l) => isToday(l.punch_time));
+    const todayLogs = allLogs.filter(
+      (l) =>
+        isToday(l.punch_time) && matchesBiotimeTerminal(l, device, bst.snToIp),
+    );
     console.log(
       `📋 [BioTime/${name}] ${todayLogs.length} today records (of ${allLogs.length} total)`,
     );
@@ -372,7 +490,8 @@ async function connectBiotimeDevice(device) {
         source: "history",
         deviceId: id,
         deviceName: name,
-        deviceIp: "BioTime",
+        deviceIp:
+          bst.snToIp[String(log.terminal_sn)] || device.terminal_ip || ip,
         pin: String(log.emp_code),
         time: log.punch_time,
         status: normalizePunchState(log.punch_state),
@@ -380,22 +499,42 @@ async function connectBiotimeDevice(device) {
     });
     broadcast({ type: "history_done", deviceId: id, count: todayLogs.length });
 
-    deviceState[id].online = true;
+    const initialOnline = termAlive();
+    deviceState[id].online = initialOnline;
     broadcast({
       type: "device_status",
       id,
       name,
       ip,
-      online: true,
-      status: "ONLINE (BioTime)",
+      online: initialOnline,
+      status: initialOnline ? "ONLINE (BioTime)" : "TERMINAL OFFLINE",
     });
 
-    lastPollTime = new Date().toISOString().slice(0, 19);
+    bst.lastPollTime = new Date().toISOString().slice(0, 19);
+    let pollTick = 0;
 
     deviceState[id].pollTimer = setInterval(async () => {
       try {
-        const newLogs = await fetchBiotimeRecords(lastPollTime, 200);
-        const todayNew = newLogs.filter((l) => isToday(l.punch_time));
+        // Refresh the terminal list every ~30s so a terminal going down/up
+        // flips this device's status even while the server stays reachable.
+        if (pinned && ++pollTick % 6 === 0) {
+          const t2 = await fetchBiotimeTerminals(id, baseUrl);
+          if (t2.terminals.length) {
+            bst.terminals = t2.terminals;
+            bst.snToIp = t2.snToIp;
+          }
+        }
+        const newLogs = await fetchBiotimeRecords(
+          id,
+          baseUrl,
+          bst.lastPollTime,
+          200,
+        );
+        const todayNew = newLogs.filter(
+          (l) =>
+            isToday(l.punch_time) &&
+            matchesBiotimeTerminal(l, device, bst.snToIp),
+        );
 
         if (todayNew.length > 0) {
           console.log(`🟢 [BioTime/${name}] ${todayNew.length} new record(s)`);
@@ -405,32 +544,37 @@ async function connectBiotimeDevice(device) {
               source: "realtime",
               deviceId: id,
               deviceName: name,
-              deviceIp: "BioTime",
+              deviceIp:
+                bst.snToIp[String(log.terminal_sn)] ||
+                device.terminal_ip ||
+                ip,
               pin: String(log.emp_code),
               time: log.punch_time,
               status: normalizePunchState(log.punch_state),
               timestamp: Date.now(),
             });
           });
-          lastPollTime = new Date().toISOString().slice(0, 19);
+          bst.lastPollTime = new Date().toISOString().slice(0, 19);
         }
 
-        broadcast({
-          type: "heartbeat",
-          deviceId: id,
-          name,
-          time: new Date().toISOString(),
-        });
-
-        if (!deviceState[id].online) {
-          deviceState[id].online = true;
+        const alive = termAlive();
+        if (alive) {
+          broadcast({
+            type: "heartbeat",
+            deviceId: id,
+            name,
+            time: new Date().toISOString(),
+          });
+        }
+        if (deviceState[id].online !== alive) {
+          deviceState[id].online = alive;
           broadcast({
             type: "device_status",
             id,
             name,
             ip,
-            online: true,
-            status: "ONLINE (BioTime)",
+            online: alive,
+            status: alive ? "ONLINE (BioTime)" : "TERMINAL OFFLINE",
           });
         }
       } catch (err) {
@@ -644,6 +788,7 @@ function removeDevice(id) {
     } catch (_) {}
   }
   delete deviceState[id];
+  delete biotimeState[id];
   console.log(`🗑️  device removed: ${id}`);
 }
 
@@ -662,8 +807,21 @@ async function fetchDeviceLogs(pin, startDate, endDate) {
 
     if (dev.type === "biotime") {
       try {
-        const records = await fetchBiotimeRecords(startTime, 10000);
+        const records = await fetchBiotimeRecords(
+          dev.id,
+          biotimeBaseUrl(dev.ip, dev.port),
+          startTime,
+          10000,
+        );
         records.forEach(r => {
+          if (
+            !matchesBiotimeTerminal(
+              r,
+              dev,
+              (biotimeState[dev.id] || {}).snToIp,
+            )
+          )
+            return;
           if (!pin || String(r.emp_code) === pin) {
             const timeDate = (r.punch_time || "").slice(0, 10);
             if ((!startDate || timeDate >= startDate) && (!endDate || timeDate <= endDate)) {

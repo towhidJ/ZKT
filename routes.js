@@ -674,7 +674,8 @@ module.exports = function register(ctx) {
     requireAuth,
     requireActiveSubscription,
     wrap(async (req, res) => {
-      const { id, name, type, ip, port, inport, serial } = req.body || {};
+      const { id, name, type, ip, port, inport, serial, terminal_ip } =
+        req.body || {};
       if (!id || !name || !type)
         return res.status(400).json({ error: "id, name, type required" });
       // ADMS devices are matched by serial (they push to us); others need an IP
@@ -686,8 +687,8 @@ module.exports = function register(ctx) {
       if (!gate.allowed) return res.status(403).json({ error: gate.reason });
       try {
         await h.run(
-          "INSERT INTO devices (id, name, type, ip, port, inport, serial, tenant_id) VALUES (?,?,?,?,?,?,?,?)",
-          [id, name, type, ip || null, port || null, inport || null, serial || null, req.tenantId],
+          "INSERT INTO devices (id, name, type, ip, port, inport, serial, terminal_ip, tenant_id) VALUES (?,?,?,?,?,?,?,?,?)",
+          [id, name, type, ip || null, port || null, inport || null, serial || null, terminal_ip || null, req.tenantId],
         );
       } catch (e) {
         if (String(e.message).includes("UNIQUE"))
@@ -724,7 +725,7 @@ module.exports = function register(ctx) {
         `UPDATE devices SET
            name = COALESCE(?,name), type = COALESCE(?,type), ip = COALESCE(?,ip),
            port = COALESCE(?,port), inport = COALESCE(?,inport),
-           serial = COALESCE(?,serial)
+           serial = COALESCE(?,serial), terminal_ip = COALESCE(?,terminal_ip)
          WHERE id = ?`,
         [
           b.name ?? null,
@@ -733,6 +734,7 @@ module.exports = function register(ctx) {
           b.port ?? null,
           b.inport ?? null,
           b.serial ?? null,
+          b.terminal_ip ?? null,
           req.params.id,
         ],
       );

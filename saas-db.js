@@ -177,6 +177,9 @@ async function initSaasSchema(db) {
   // ── ADMS push devices are matched by serial number ──────────────────────
   await addColumnIfMissing(h, "devices", "serial", "TEXT");
 
+  // ── BioTime terminals may alternatively be matched by their terminal IP ──
+  await addColumnIfMissing(h, "devices", "terminal_ip", "TEXT");
+
   // ── i18n: per-account UI language ────────────────────────────────────────
   await addColumnIfMissing(h, "accounts", "language", "TEXT DEFAULT 'en'");
 
@@ -189,6 +192,21 @@ async function initSaasSchema(db) {
     last_seen TEXT,
     created_at TEXT DEFAULT (datetime('now','+6 hours'))
   )`);
+
+  // ── Indexes: every hot query filters on these; without them each request
+  //    full-scans the tables while punch INSERTs hold the write lock ────────
+  await h.run(`CREATE INDEX IF NOT EXISTS idx_att_tenant_time
+    ON attendance_logs (tenant_id, time)`);
+  await h.run(`CREATE INDEX IF NOT EXISTS idx_att_pin_time
+    ON attendance_logs (pin, time)`);
+  await h.run(`CREATE INDEX IF NOT EXISTS idx_devices_tenant
+    ON devices (tenant_id)`);
+  await h.run(`CREATE INDEX IF NOT EXISTS idx_members_tenant
+    ON members (tenant_id)`);
+  await h.run(`CREATE INDEX IF NOT EXISTS idx_subs_tenant_status
+    ON subscriptions (tenant_id, status)`);
+  await h.run(`CREATE INDEX IF NOT EXISTS idx_smslog_tenant_status
+    ON sms_log (tenant_id, status, created_at)`);
 
   // ── Seeds ──────────────────────────────────────────────────────────────
   await seedDefaults(h);
