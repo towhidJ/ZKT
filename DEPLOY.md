@@ -14,6 +14,17 @@ SUPERADMIN_PASS=<strong password>
 # BioTime (if used)
 BIOTIME_PASSWORD=...
 
+# Device reconnect/restart এ কত দিন পিছনের stored log টানা হবে।
+# Default 7. Device বা server অনেক দিন বন্ধ থাকার পর backfill করতে হলে এটা
+# সাময়িকভাবে বাড়িয়ে নিয়ে একবার restart করুন (যেমন 45), তারপর আবার নামিয়ে দিন —
+# বড় মান মানে প্রতিটা reconnect এ বেশি record পড়া ও পাঠানো।
+HISTORY_BACKFILL_DAYS=7
+
+# Webhook delivery এ সর্বোচ্চ কত চেষ্টা (exponential backoff: 0.5s, 1s, 2s…)।
+# 5xx ও network error এ retry হয়; 4xx (যেমন 401 invalid signature) এ হয় না,
+# কারণ ওটা config ভুল। যেটাই হোক, ব্যর্থ payload webhook_dead_letter এ জমা থাকে।
+WEBHOOK_MAX_ATTEMPTS=4
+
 # SMTP for email notifications (optional; mock mode without it)
 SMTP_HOST=smtp.example.com
 SMTP_PORT=587

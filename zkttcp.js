@@ -166,16 +166,66 @@ function normalizePunchState(state) {
   return "255"; // Unknown
 }
 
-// আজকের date string: "2026-05-18"
+/**
+ * যেকোনো punch time কে "YYYY-MM-DD HH:MM:SS" (server local time) এ normalize করে।
+ *
+ * এটা দরকার কারণ device এর দুই পথ দুই রকম type দেয়:
+ *   - node-zklib getAttendances()  → recordTime একটা **Date object**
+ *   - BioTime / ADMS push          → punch_time একটা string
+ * আগে সব জায়গায় সরাসরি String(v).slice(0,10) করা হত, আর Date এর জন্য সেটা
+ * "Sat Sep 05" দিত — ফলে প্রতিটা date compare fail করত (withinBackfill দেখো)।
+ *
+ * toISOString() ব্যবহার করা যাবে না: ওটা UTC এ নামায়, BD (+6) তে ৬ ঘণ্টা পিছিয়ে
+ * যায় এবং ভোর ৬টার আগের punch আগের দিনে চলে যায়।
+ */
+function toLocalStamp(v) {
+  if (v === null || v === undefined || v === "") return null;
+  if (v instanceof Date) {
+    if (Number.isNaN(v.getTime())) return null;
+    const p = (n) => String(n).padStart(2, "0");
+    return (
+      `${v.getFullYear()}-${p(v.getMonth() + 1)}-${p(v.getDate())} ` +
+      `${p(v.getHours())}:${p(v.getMinutes())}:${p(v.getSeconds())}`
+    );
+  }
+  // ইতিমধ্যেই string — "2026-09-05T09:03:12" ধরনের ISO separator সমান করে দাও
+  return String(v).replace("T", " ").slice(0, 19);
+}
+
+// একই জিনিস, শুধু date অংশ: "2026-09-05"
+function toLocalDate(v) {
+  const s = toLocalStamp(v);
+  return s ? s.slice(0, 10) : null;
+}
+
+// আজকের date string: "2026-05-18" (server local time, UTC নয়)
 function todayDateStr() {
-  const d = new Date();
-  return d.toISOString().slice(0, 10);
+  return toLocalDate(new Date());
 }
 
 // log time টা আজকের কিনা
 function isToday(timeStr) {
-  if (!timeStr) return false;
-  return String(timeStr).slice(0, 10) === todayDateStr();
+  const day = toLocalDate(timeStr);
+  return day !== null && day === todayDateStr();
+}
+
+/**
+ * Device এ কত দিন পিছনের punch পর্যন্ত টানব (history fetch এর সময়)।
+ * আগে শুধু isToday() ছিল — ফলে device কয়েক দিন offline থাকলে বা tenant এর
+ * webhook পরে চালু হলে সেই দিনগুলোর punch আর কোথাও যেত না।
+ * 0 দিলে আগের মতোই শুধু আজকের।
+ */
+const HISTORY_BACKFILL_DAYS = Number(process.env.HISTORY_BACKFILL_DAYS ?? 7);
+
+function withinBackfill(timeStr) {
+  const day = toLocalDate(timeStr);
+  if (!day) return false;
+  const today = todayDateStr();
+  if (day === today) return true;
+  if (HISTORY_BACKFILL_DAYS <= 0) return false;
+  const from = new Date();
+  from.setDate(from.getDate() - HISTORY_BACKFILL_DAYS);
+  return day >= toLocalDate(from) && day <= today;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -293,6 +343,18 @@ function todayStartStr() {
   return d.toISOString().slice(0, 19);
 }
 
+/**
+ * History fetch এর শুরুর সময় — HISTORY_BACKFILL_DAYS দিন আগে থেকে।
+ * BioTime এর API query তেই start_time থাকে, তাই এখানে আজকের শুরু চাইলে
+ * পুরনো দিনের record সার্ভার থেকেই আসত না (client side filter করেও লাভ নেই)।
+ */
+function backfillStartStr() {
+  const d = new Date();
+  d.setDate(d.getDate() - Math.max(0, HISTORY_BACKFILL_DAYS));
+  d.setHours(0, 0, 0, 0);
+  return d.toISOString().slice(0, 19);
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 //  HELPER: HTTP/HTTPS request
 // ─────────────────────────────────────────────────────────────────────────────
@@ -330,6 +392,9 @@ function httpRequest(urlStr, options = {}, body = null) {
 // ─────────────────────────────────────────────────────────────────────────────
 //  BROADCAST
 // ─────────────────────────────────────────────────────────────────────────────
+// device → history punch buffer; history_done এ flush হয়ে webhook এ যায়
+const historyBuffer = {};
+
 function broadcast(data) {
   if (data.type === "attendance") {
     // Resolve the owning tenant from the device so every downstream write is scoped.
@@ -337,14 +402,45 @@ function broadcast(data) {
     const tenantId = (dev && dev.tenant_id) || null;
     data.tenantId = tenantId;
 
+    // Usable time ছাড়া punch লিখলে কোনো লাভ নেই — SQLite এ NULL/"undefined"
+    // বসে যায়, UNIQUE(pin,time) এ NULL গুলো distinct, তাই প্রতিটা punch আলাদা
+    // junk row বানায় আর কোনো date-filter করা report এ কখনো দেখা যায় না।
+    data.time = toLocalStamp(data.time);
+    if (!data.time) {
+      console.warn(
+        `⚠️  [${data.deviceName || data.deviceId}] punch without usable time, skipped — pin ${data.pin} (source: ${data.source})`,
+      );
+      return;
+    }
+
     try {
       const stmt = db.prepare(
         "INSERT OR IGNORE INTO attendance_logs (deviceId, pin, time, status, tenant_id) VALUES (?, ?, ?, ?, ?)",
       );
-      stmt.run(data.deviceId, data.pin, data.time, data.status, tenantId);
+      // একটা punch DB তে না গেলে সেটা জানা দরকার — আগে callback ছাড়া run()
+      // করা হত, আর sqlite3 error async এ আসে, তাই নিচের try/catch কখনোই সেটা
+      // দেখতে পেত না (INSERT OR IGNORE এর সাথে মিলে ১০০% অদৃশ্য ছিল)।
+      stmt.run(
+        data.deviceId, data.pin, data.time, data.status, tenantId,
+        (err) => {
+          if (err)
+            console.error(
+              `❌ attendance insert failed (pin ${data.pin} @ ${data.time}):`,
+              err.message,
+            );
+        },
+      );
       stmt.finalize();
     } catch (err) {
       console.error("❌ Failed to save attendance to DB:", err.message);
+    }
+
+    // tenant না থাকলে punch SQLite এ থাকে কিন্তু webhook/SMS কিছুই যায় না —
+    // অর্থাৎ HRIS এ কখনো পৌঁছায় না। নীরবে হারানোর বদলে স্পষ্ট করে বলি।
+    if (!tenantId) {
+      console.warn(
+        `⚠️  [${data.deviceName || data.deviceId}] device এ tenant_id নেই — punch (pin ${data.pin} @ ${data.time}) HRIS এ যাবে না। devices table এ tenant_id সেট করুন।`,
+      );
     }
 
     // Outward notifications fire ONLY for genuinely new (real-time) punches —
@@ -373,15 +469,57 @@ function broadcast(data) {
         .notifyPunch(tenantId, data.pin, data.time, data.status)
         .catch((e) => console.error("❌ SMS notify failed:", e.message));
     }
+
+    // History punches (device log replay / backfill) — jomiye rakhi, device er
+    // history_done ashle ek batch e webhook e jabe. SMS pathai na, karon egulo
+    // purono punch; ekhon alert korle bhul hoto.
+    if (tenantId && data.source === "history") {
+      (historyBuffer[data.deviceId] ||= []).push({
+        pin: String(data.pin),
+        time: data.time,
+        status: String(data.status),
+        deviceIp: data.deviceIp || (dev && (dev.terminal_ip || dev.ip)),
+      });
+    }
+  }
+
+  // Device er history pora shesh — jomano punch gulo ek shathe pathai
+  if (data.type === "history_done") {
+    const dev = deviceState[data.deviceId];
+    const tenantId = (dev && dev.tenant_id) || null;
+    const records = historyBuffer[data.deviceId] || [];
+    delete historyBuffer[data.deviceId];
+
+    if (tenantId && records.length) {
+      console.log(
+        `📦 [${data.deviceId}] ${records.length} history punch → webhook batch`,
+      );
+      webhook
+        .notifyPunchBatch(tenantId, records, {
+          deviceId: data.deviceId,
+          deviceName: dev && dev.name,
+          source: "history",
+        })
+        .catch((e) => console.error("❌ Webhook batch failed:", e.message));
+    }
+  }
+
+  // device_status carries `id` (not `deviceId`) and never had tenantId
+  // resolved above — without this, every org's Live dashboard saw every
+  // device on the whole server (including other orgs' and orphan devices).
+  if (data.type === "device_status" && data.tenantId === undefined) {
+    const dev = deviceState[data.id];
+    data.tenantId = (dev && dev.tenant_id) || null;
   }
 
   const msg = JSON.stringify(data);
   wss.clients.forEach((c) => {
     if (c.readyState !== WebSocket.OPEN) return;
-    // Tenant isolation: a scoped client only receives its own tenant's punches.
-    // Unscoped clients (no token / super_admin) still see everything (back-compat).
+    // Tenant isolation: a scoped client only receives its own tenant's punches
+    // and device status. Unscoped clients (no token / super_admin) still see
+    // everything (back-compat).
     if (
-      data.type === "attendance" &&
+      (data.type === "attendance" || data.type === "device_status") &&
       c.tenantId &&
       data.tenantId &&
       c.tenantId !== data.tenantId
@@ -474,11 +612,14 @@ async function connectBiotimeDevice(device) {
     const termAlive = () =>
       !pinned ||
       biotimeTerminalOnline(findBiotimeTerminal(device, bst.terminals));
-    const allLogs = await fetchBiotimeRecords(id, baseUrl, todayStartStr());
+    // backfill window থেকে — আগে todayStartStr() ছিল বলে পুরনো দিন আসত না।
+    // কয়েক দিনের punch এক পাতায় ধরাতে page size ও বড় লাগে (default 1000 এ
+    // ব্যস্ত terminal এ পুরনো দিন কেটে যেত)।
+    const allLogs = await fetchBiotimeRecords(id, baseUrl, backfillStartStr(), 5000);
 
     const todayLogs = allLogs.filter(
       (l) =>
-        isToday(l.punch_time) && matchesBiotimeTerminal(l, device, bst.snToIp),
+        withinBackfill(l.punch_time) && matchesBiotimeTerminal(l, device, bst.snToIp),
     );
     console.log(
       `📋 [BioTime/${name}] ${todayLogs.length} today records (of ${allLogs.length} total)`,
@@ -493,7 +634,7 @@ async function connectBiotimeDevice(device) {
         deviceIp:
           bst.snToIp[String(log.terminal_sn)] || device.terminal_ip || ip,
         pin: String(log.emp_code),
-        time: log.punch_time,
+        time: toLocalStamp(log.punch_time),
         status: normalizePunchState(log.punch_state),
       });
     });
@@ -549,7 +690,7 @@ async function connectBiotimeDevice(device) {
                 device.terminal_ip ||
                 ip,
               pin: String(log.emp_code),
-              time: log.punch_time,
+              time: toLocalStamp(log.punch_time),
               status: normalizePunchState(log.punch_state),
               timestamp: Date.now(),
             });
@@ -647,7 +788,7 @@ async function connectTcpDevice(device) {
     const attendance = await zk.getAttendances();
     const allLogs = attendance?.data || [];
 
-    const todayLogs = allLogs.filter((l) => isToday(l.recordTime));
+    const todayLogs = allLogs.filter((l) => withinBackfill(l.recordTime));
     console.log(
       `📋 [${name}] ${todayLogs.length} today logs (of ${allLogs.length} total)`,
     );
@@ -660,8 +801,10 @@ async function connectTcpDevice(device) {
         deviceName: name,
         deviceIp: ip,
         pin: String(log.deviceUserId),
-        time: log.recordTime,
-        status: String(log.type),
+        time: toLocalStamp(log.recordTime),
+        // decodeRecordData40 এ punch type নেই, তাই undefined এ "255" (unknown) —
+        // biotime path ও normalizePunchState দিয়ে এখানেই এসে ঠেকে।
+        status: log.type === undefined ? "255" : String(log.type),
       });
     });
     broadcast({ type: "history_done", deviceId: id, count: todayLogs.length });
@@ -675,8 +818,12 @@ async function connectTcpDevice(device) {
         deviceName: name,
         deviceIp: ip,
         pin: String(data.userId),
-        time: data.recordTime,
-        status: String(data.type),
+        // node-zklib এর decodeRecordRealTimeLog52 দেয় { userId, attTime } —
+        // recordTime/type কোনোটাই নেই। আগে এখানে data.recordTime পড়া হত, ফলে
+        // time undefined যেত আর receiver এ moment(undefined) = server এর now,
+        // অর্থাৎ device এর আসল punch time হারিয়ে যেত।
+        time: toLocalStamp(data.attTime ?? data.recordTime),
+        status: data.type === undefined ? "255" : String(data.type),
         timestamp: Date.now(),
       });
     });
@@ -823,13 +970,13 @@ async function fetchDeviceLogs(pin, startDate, endDate) {
           )
             return;
           if (!pin || String(r.emp_code) === pin) {
-            const timeDate = (r.punch_time || "").slice(0, 10);
+            const timeDate = toLocalDate(r.punch_time) || "";
             if ((!startDate || timeDate >= startDate) && (!endDate || timeDate <= endDate)) {
                allLogs.push({ 
                  id: Math.random().toString(36).substr(2, 9), 
                  deviceId: dev.id, 
                  pin: String(r.emp_code), 
-                 time: r.punch_time, 
+                 time: toLocalStamp(r.punch_time), 
                  status: normalizePunchState(r.punch_state) 
                });
             }
@@ -842,18 +989,19 @@ async function fetchDeviceLogs(pin, startDate, endDate) {
         if (records && records.data) {
           records.data.forEach(r => {
             if (!pin || String(r.deviceUserId) === pin) {
-               let tStr = r.recordTime;
-               if (tStr instanceof Date) tStr = tStr.toISOString();
-               else tStr = String(tStr);
-               
+               // আগে Date হলে toISOString() করা হত — ওটা UTC, তাই BD তে punch
+               // ৬ ঘণ্টা পিছিয়ে যেত আর ভোর ৬টার আগের punch আগের দিনে পড়ত।
+               const tStr = toLocalStamp(r.recordTime);
+               if (!tStr) return;
+
                const tDay = tStr.slice(0, 10);
                if ((!startDate || tDay >= startDate) && (!endDate || tDay <= endDate)) {
                  allLogs.push({ 
                    id: Math.random().toString(36).substr(2, 9), 
                    deviceId: dev.id, 
                    pin: String(r.deviceUserId), 
-                   time: tStr.replace('T', ' ').slice(0, 19), 
-                   status: String(r.type) 
+                   time: tStr, 
+                   status: r.type === undefined ? "255" : String(r.type) 
                  });
                }
             }
@@ -989,7 +1137,13 @@ app.get("/api/attendance/:pin", async (req, res) => {
     const pin = req.params.pin;
     const { start, end } = req.query;
     const logs = await fetchDeviceLogs(pin, start, end);
-    res.json(logs.slice(0, 100));
+    // আগে হার্ডকোড 100 ছিল — কয়েক দিনের range চাইলে বাকিটা চুপচাপ কেটে যেত আর
+    // device vs DB তুলনা ভুল দেখাত। এখন ?limit= দিয়ে বাড়ানো যায়।
+    // Response একটা plain array-ই থাকে — dashboard (Dashboard.jsx:818) সেটাই
+    // ধরে আছে। মোট কতটা পাওয়া গেল সেটা header এ, যাতে cap হলে বোঝা যায়।
+    const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 20000);
+    res.header("X-Total-Count", String(logs.length));
+    res.json(logs.slice(0, limit));
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

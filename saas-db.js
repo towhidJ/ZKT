@@ -44,6 +44,31 @@ async function addColumnIfMissing(helpers, table, column, definition) {
   }
 }
 
+// Old databases had ONE webhook per tenant (tenant_id was the PRIMARY KEY and
+// there was no `id` column). Rebuild the table so a tenant can have many rows,
+// carrying the single existing webhook over as the first row.
+async function migrateWebhooksToMulti(h) {
+  const cols = await h.all(`PRAGMA table_info(webhook_settings)`);
+  if (cols.some((c) => c.name === "id")) return; // already multi-webhook shape
+
+  await h.run(`ALTER TABLE webhook_settings RENAME TO webhook_settings_old`);
+  await h.run(`CREATE TABLE webhook_settings (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id INTEGER NOT NULL,
+    label TEXT,
+    url TEXT,
+    secret TEXT,
+    enabled INTEGER DEFAULT 0,
+    events TEXT DEFAULT 'attendance'
+  )`);
+  await h.run(
+    `INSERT INTO webhook_settings (tenant_id, label, url, secret, enabled, events)
+     SELECT tenant_id, 'Default', url, secret, enabled, events FROM webhook_settings_old`,
+  );
+  await h.run(`DROP TABLE webhook_settings_old`);
+  console.log("🛠️  migrated: webhook_settings → multiple webhooks per tenant");
+}
+
 async function initSaasSchema(db) {
   const h = makeHelpers(db);
 
@@ -133,14 +158,20 @@ async function initSaasSchema(db) {
     created_at TEXT DEFAULT (datetime('now','+6 hours'))
   )`);
 
-  // ── Per-tenant outbound webhook (each org routes punches to its own DB) ──
+  // ── Per-tenant outbound webhooks (each org routes punches to its own DB) ──
+  // A tenant may configure MANY webhooks; each enabled one receives every event.
   await h.run(`CREATE TABLE IF NOT EXISTS webhook_settings (
-    tenant_id INTEGER PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id INTEGER NOT NULL,
+    label TEXT,
     url TEXT,
     secret TEXT,
     enabled INTEGER DEFAULT 0,
     events TEXT DEFAULT 'attendance'
   )`);
+  await migrateWebhooksToMulti(h);
+  await h.run(`CREATE INDEX IF NOT EXISTS idx_webhook_tenant
+    ON webhook_settings (tenant_id)`);
 
   // ── Email audit log (expiry reminders, offline alerts, welcome mails) ───
   await h.run(`CREATE TABLE IF NOT EXISTS email_log (
@@ -154,6 +185,26 @@ async function initSaasSchema(db) {
     response TEXT,
     created_at TEXT DEFAULT (datetime('now','+6 hours'))
   )`);
+
+  // ── Dead letter: যেসব delivery শেষ চেষ্টাতেও fail করেছে ──────────────────
+  // আগে fail করা punch শুধু webhook_log এ ok=0 হিসেবে থাকত — payload টা আর
+  // কোথাও ছিল না, তাই receiver ঠিক হওয়ার পরেও সেগুলো আর পাঠানো যেত না।
+  // এখানে payload টা রেখে দিলে secret/endpoint ঠিক করার পর replay করা যায়।
+  await h.run(`CREATE TABLE IF NOT EXISTS webhook_dead_letter (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tenant_id INTEGER NOT NULL,
+    webhook_id INTEGER,
+    url TEXT,
+    event TEXT,
+    payload TEXT,
+    status_code INTEGER,
+    error TEXT,
+    attempts INTEGER,
+    replayed_at TEXT,
+    created_at TEXT DEFAULT (datetime('now','+6 hours'))
+  )`);
+  await h.run(`CREATE INDEX IF NOT EXISTS idx_deadletter_pending
+    ON webhook_dead_letter (tenant_id, replayed_at)`);
 
   await h.run(`CREATE TABLE IF NOT EXISTS webhook_log (
     id INTEGER PRIMARY KEY AUTOINCREMENT,

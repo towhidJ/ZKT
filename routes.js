@@ -982,35 +982,46 @@ module.exports = function register(ctx) {
   );
 
   // ── WEBHOOK settings (shared by org + super-admin) ────────────────────
-  const getWebhook = async (tenantId) => {
-    const s =
-      (await h.get("SELECT * FROM webhook_settings WHERE tenant_id = ?", [
-        tenantId,
-      ])) || { tenant_id: Number(tenantId), enabled: 0, events: "attendance" };
-    if (s.secret) s.secret = "••••••••"; // never leak the raw secret
-    return s;
-  };
-  const putWebhook = async (tenantId, b) => {
-    let secret = b.secret;
-    if (secret === "••••••••") secret = undefined; // keep existing
-    const exists = await h.get(
-      "SELECT tenant_id FROM webhook_settings WHERE tenant_id = ?",
+  // Returns the LIST of a tenant's webhooks (secrets masked).
+  const getWebhooks = async (tenantId) => {
+    const rows = await h.all(
+      "SELECT * FROM webhook_settings WHERE tenant_id = ? ORDER BY id",
       [tenantId],
     );
-    const enabled = b.enabled === undefined ? null : b.enabled ? 1 : 0;
-    if (exists) {
-      await h.run(
-        `UPDATE webhook_settings SET url = COALESCE(?,url), secret = COALESCE(?,secret),
-           enabled = COALESCE(?,enabled), events = COALESCE(?,events) WHERE tenant_id = ?`,
-        [b.url ?? null, secret ?? null, enabled, b.events ?? null, tenantId],
-      );
-    } else {
-      await h.run(
-        `INSERT INTO webhook_settings (tenant_id, url, secret, enabled, events)
-         VALUES (?,?,?,?,?)`,
-        [tenantId, b.url || null, secret || null, b.enabled ? 1 : 0, b.events || "attendance"],
-      );
-    }
+    return rows.map((s) => ({
+      ...s,
+      secret: s.secret ? "••••••••" : "", // never leak the raw secret
+    }));
+  };
+  // Create ONE webhook for a tenant → returns its new id.
+  const createWebhook = async (tenantId, w) => {
+    const r = await h.run(
+      `INSERT INTO webhook_settings (tenant_id, label, url, secret, enabled, events)
+       VALUES (?,?,?,?,?,?)`,
+      [tenantId, w.label || null, w.url || null, w.secret || null,
+       w.enabled ? 1 : 0, w.events || "attendance"],
+    );
+    return r.lastID;
+  };
+  // Update ONE webhook (only if it belongs to this tenant). Masked secret kept.
+  const updateWebhook = async (tenantId, wid, w) => {
+    let secret = w.secret;
+    if (secret === "••••••••") secret = undefined; // keep existing on update
+    const r = await h.run(
+      `UPDATE webhook_settings SET label = ?, url = ?, secret = COALESCE(?,secret),
+         enabled = ?, events = ? WHERE id = ? AND tenant_id = ?`,
+      [w.label || null, w.url || null, secret ?? null, w.enabled ? 1 : 0,
+       w.events || "attendance", wid, tenantId],
+    );
+    return r.changes > 0;
+  };
+  // Delete ONE webhook (only if it belongs to this tenant).
+  const deleteWebhook = async (tenantId, wid) => {
+    const r = await h.run(
+      "DELETE FROM webhook_settings WHERE id = ? AND tenant_id = ?",
+      [wid, tenantId],
+    );
+    return r.changes > 0;
   };
   // "now" in a tenant's local time, formatted like device punch times.
   const tenantNow = (offsetMinutes) =>
@@ -1034,14 +1045,34 @@ module.exports = function register(ctx) {
     "/api/org/webhook",
     requireAuth,
     requireActiveSubscription,
-    wrap(async (req, res) => res.json({ settings: await getWebhook(req.tenantId) })),
+    wrap(async (req, res) => res.json({ webhooks: await getWebhooks(req.tenantId) })),
   );
-  app.put(
+  app.post(
     "/api/org/webhook",
     requireAuth,
     requireActiveSubscription,
     wrap(async (req, res) => {
-      await putWebhook(req.tenantId, req.body || {});
+      const id = await createWebhook(req.tenantId, req.body || {});
+      res.json({ ok: true, id });
+    }),
+  );
+  app.put(
+    "/api/org/webhook/:wid",
+    requireAuth,
+    requireActiveSubscription,
+    wrap(async (req, res) => {
+      const ok = await updateWebhook(req.tenantId, req.params.wid, req.body || {});
+      if (!ok) return res.status(404).json({ error: "Webhook not found" });
+      res.json({ ok: true });
+    }),
+  );
+  app.delete(
+    "/api/org/webhook/:wid",
+    requireAuth,
+    requireActiveSubscription,
+    wrap(async (req, res) => {
+      const ok = await deleteWebhook(req.tenantId, req.params.wid);
+      if (!ok) return res.status(404).json({ error: "Webhook not found" });
       res.json({ ok: true });
     }),
   );
@@ -1073,18 +1104,101 @@ module.exports = function register(ctx) {
     ),
   );
 
+  // ── Dead letter: দেখা ও replay ───────────────────────────────────────────
+  // যেসব punch receiver এ পৌঁছায়নি (যেমন secret mismatch এ 401), সেগুলো
+  // webhook_dead_letter এ জমা থাকে। Endpoint/secret ঠিক করার পর এখান থেকেই
+  // আবার পাঠানো যায় — device এ ফিরে যাওয়ার দরকার হয় না।
+  app.get(
+    "/api/org/webhook-dead-letter",
+    requireAuth,
+    requireActiveSubscription,
+    wrap(async (req, res) =>
+      res.json(
+        await h.all(
+          `SELECT id, webhook_id, url, event, status_code, error, attempts, replayed_at, created_at,
+                  length(payload) AS payload_bytes
+           FROM webhook_dead_letter
+           WHERE tenant_id = ? AND (? = '1' OR replayed_at IS NULL)
+           ORDER BY id DESC LIMIT 500`,
+          [req.tenantId, req.query.all === "1" ? "1" : "0"],
+        ),
+      ),
+    ),
+  );
+
+  app.post(
+    "/api/org/webhook/replay",
+    requireAuth,
+    requireActiveSubscription,
+    wrap(async (req, res) => {
+      const limit = Math.min(Math.max(Number(req.body?.limit) || 500, 1), 5000);
+      const rows = await h.all(
+        `SELECT id, event, payload FROM webhook_dead_letter
+         WHERE tenant_id = ? AND replayed_at IS NULL
+         ORDER BY id ASC LIMIT ?`,
+        [req.tenantId, limit],
+      );
+
+      let sent = 0;
+      const failed = [];
+      // Sequential — receiver এর in/out summary read-modify-write করে, তাই
+      // একসাথে পাঠালে একই employee+date এ race হবে।
+      for (const row of rows) {
+        let payload;
+        try {
+          payload = JSON.parse(row.payload);
+        } catch {
+          failed.push({ id: row.id, error: "unparsable payload" });
+          continue;
+        }
+        // event/tenantId deliver() নিজেই বসায়, তাই বাদ দিয়ে দিই
+        const { event, tenantId, ...rest } = payload;
+        const out = await webhook.deliver(req.tenantId, row.event, rest);
+        if (out.ok) {
+          await h.run(
+            "UPDATE webhook_dead_letter SET replayed_at = datetime('now','+6 hours') WHERE id = ?",
+            [row.id],
+          );
+          sent++;
+        } else {
+          failed.push({ id: row.id, error: out.error || "delivery failed" });
+        }
+      }
+
+      res.json({ pending: rows.length, replayed: sent, failed: failed.length, failures: failed.slice(0, 20) });
+    }),
+  );
+
   // Super-admin-scoped (per tenant id)
   const superOnly = [requireAuth, requireRole("super_admin")];
   app.get(
     "/api/admin/tenants/:id/webhook",
     ...superOnly,
-    wrap(async (req, res) => res.json({ settings: await getWebhook(req.params.id) })),
+    wrap(async (req, res) => res.json({ webhooks: await getWebhooks(req.params.id) })),
   );
-  app.put(
+  app.post(
     "/api/admin/tenants/:id/webhook",
     ...superOnly,
     wrap(async (req, res) => {
-      await putWebhook(req.params.id, req.body || {});
+      const id = await createWebhook(req.params.id, req.body || {});
+      res.json({ ok: true, id });
+    }),
+  );
+  app.put(
+    "/api/admin/tenants/:id/webhook/:wid",
+    ...superOnly,
+    wrap(async (req, res) => {
+      const ok = await updateWebhook(req.params.id, req.params.wid, req.body || {});
+      if (!ok) return res.status(404).json({ error: "Webhook not found" });
+      res.json({ ok: true });
+    }),
+  );
+  app.delete(
+    "/api/admin/tenants/:id/webhook/:wid",
+    ...superOnly,
+    wrap(async (req, res) => {
+      const ok = await deleteWebhook(req.params.id, req.params.wid);
+      if (!ok) return res.status(404).json({ error: "Webhook not found" });
       res.json({ ok: true });
     }),
   );
